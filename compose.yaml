@@ -1,0 +1,31 @@
+# Same three services for a later VM. This laptop run uses Nix instead,
+# because this user cannot talk to the local Docker socket.
+# NATS has no authentication in this initial run.
+services:
+  nats:
+    image: nats:2.15
+    ports:
+      - "4222:4222"
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: battery
+      POSTGRES_PASSWORD: battery
+      POSTGRES_DB: battery
+    ports:
+      - "5432:5432"
+    volumes:
+      - battery-pg:/var/lib/postgresql
+  app:
+    build: ./management
+    environment:
+      DATABASE_URL: postgresql://battery:battery@postgres:5432/battery
+      NATS_URL: nats://nats:4222
+    ports:
+      - "8080:8080"
+    depends_on:
+      - postgres
+      - nats
+
+volumes:
+  battery-pg:

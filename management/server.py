@@ -1,0 +1,585 @@
+"""Phone management app for the FRC battery tester.
+
+The phone is the only control in normal operation. It names the battery,
+confirms where the battery is, and asks the tester to measure. The tester
+has no button on this path.
+
+NATS subjects, with no authentication in this initial run:
+
+  battery.test.request
+    {"test_id", "battery_id", "label", "location"}
+    location is "on_charger" or "off_charger".
+
+  battery.test.result
+    {"test_id", "open_circuit_mv", "load_10_ohm_ma", "load_05_ohm_ma", "ok"}
+    "ok" is optional. When it is missing, an open-circuit reading of at
+    least 12000 mV passes. That floor is a placeholder for a 12 V pack.
+
+Postgres is the record. A pass does not move the battery by itself. The
+person taps that they moved it, and only then does the stored place change.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import os
+import socket
+import threading
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import nats
+import psycopg
+from fastapi import FastAPI, Form, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
+from psycopg.rows import dict_row
+
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL", "postgresql://battery@127.0.0.1:5432/battery"
+)
+NATS_URL = os.environ.get("NATS_URL", "nats://127.0.0.1:4222")
+REQUEST_SUBJECT = "battery.test.request"
+RESULT_SUBJECT = "battery.test.result"
+MIN_OPEN_CIRCUIT_MV = 12_000
+TEST_TIMEOUT_S = 20
+
+SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+
+_nats_loop: asyncio.AbstractEventLoop | None = None
+_nats_client = None
+_stop = threading.Event()
+_thread: threading.Thread | None = None
+
+
+def connect():
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+def apply_schema() -> None:
+    with connect() as conn:
+        conn.execute(SCHEMA)
+        conn.commit()
+
+
+def lan_ip() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.168.1.1", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def location_text(location: str) -> str:
+    if location == "on_charger":
+        return "On a charger"
+    return "Off a charger"
+
+
+def other_location(location: str) -> str:
+    if location == "on_charger":
+        return "off_charger"
+    return "on_charger"
+
+
+def instruction_for(label: str, location: str, passed: bool, timed_out: bool) -> str:
+    if timed_out:
+        return f"The tester did not answer. Leave battery {label} where it is."
+    if not passed:
+        return f"Leave battery {label} where it is."
+    if location == "on_charger":
+        return f"Battery {label} can come off the charger."
+    return f"Battery {label} can go on a charger."
+
+
+def millivolts(value: int | None) -> str:
+    if value is None:
+        return "not reported"
+    return f"{value / 1000:.2f} V"
+
+
+def milliamps(value: int | None) -> str:
+    if value is None:
+        return "not reported"
+    return f"{value / 1000:.2f} A"
+
+
+def page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
+    refresh_tag = '<meta http-equiv="refresh" content="1">' if refresh else ""
+    document = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {refresh_tag}
+  <title>{html.escape(title)}</title>
+  <style>
+    body {{
+      margin: 0;
+      font: 18px/1.4 sans-serif;
+      background: #f4f1ea;
+      color: #1c1915;
+    }}
+    main {{
+      max-width: 32rem;
+      margin: 0 auto;
+      padding: 1.25rem 1rem 3rem;
+    }}
+    a {{ color: inherit; }}
+    h1 {{ font-size: 1.6rem; margin: 0 0 1rem; }}
+    p {{ margin: 0.4rem 0; }}
+    .card {{
+      display: block;
+      background: white;
+      border: 1px solid #d9d2c5;
+      border-radius: 12px;
+      padding: 1rem;
+      margin: 0 0 0.75rem;
+      text-decoration: none;
+    }}
+    .where {{ color: #5c564c; }}
+    form {{ margin: 0.75rem 0; }}
+    input, button {{
+      font: inherit;
+      width: 100%;
+      box-sizing: border-box;
+    }}
+    input {{
+      padding: 0.8rem;
+      border: 1px solid #b7b0a4;
+      border-radius: 10px;
+    }}
+    button {{
+      margin-top: 0.6rem;
+      padding: 0.9rem;
+      border: 0;
+      border-radius: 12px;
+      background: #1f4b3a;
+      color: white;
+    }}
+    button.secondary {{ background: #3f3a33; }}
+    .instruction {{
+      background: white;
+      border-left: 6px solid #1f4b3a;
+      padding: 0.9rem 1rem;
+      margin: 1rem 0;
+    }}
+    .bad {{ border-left-color: #8a3b2a; }}
+    .foot {{ margin-top: 2rem; color: #5c564c; font-size: 0.9rem; }}
+  </style>
+</head>
+<body>
+  <main>
+    {body}
+  </main>
+</body>
+</html>
+"""
+    return HTMLResponse(document)
+
+
+def home_page() -> HTMLResponse:
+    with connect() as conn:
+        batteries = conn.execute(
+            "select id, label, location from batteries order by lower(label)"
+        ).fetchall()
+    items = []
+    for battery in batteries:
+        items.append(
+            f'<a class="card" href="/batteries/{battery["id"]}">'
+            f"<strong>{html.escape(battery['label'])}</strong>"
+            f'<p class="where">{location_text(battery["location"])}</p>'
+            f"</a>"
+        )
+    listing = "\n".join(items) or "<p>No batteries yet.</p>"
+    body = f"""
+    <h1>Batteries</h1>
+    {listing}
+    <form method="post" action="/batteries">
+      <label for="label">Add a battery</label>
+      <input id="label" name="label" maxlength="32" required autocomplete="off">
+      <button type="submit">Add battery</button>
+    </form>
+    <p class="foot">On a phone, open http://{html.escape(lan_ip())}:8080</p>
+    """
+    return page("Batteries", body)
+
+
+def battery_page(battery_id: uuid.UUID) -> HTMLResponse:
+    with connect() as conn:
+        battery = conn.execute(
+            "select id, label, location from batteries where id = %s",
+            (battery_id,),
+        ).fetchone()
+        latest = conn.execute(
+            """
+            select id, status, instruction, requested_at
+            from tests
+            where battery_id = %s
+            order by requested_at desc
+            limit 1
+            """,
+            (battery_id,),
+        ).fetchone()
+    if battery is None:
+        raise HTTPException(404, "No such battery")
+    latest_line = ""
+    if latest is not None:
+        latest_line = (
+            f'<p><a href="/tests/{latest["id"]}">Last test: {html.escape(latest["status"])}</a></p>'
+        )
+    other = other_location(battery["location"])
+    body = f"""
+    <p><a href="/">All batteries</a></p>
+    <h1>Battery {html.escape(battery["label"])}</h1>
+    <p class="where">{location_text(battery["location"])}</p>
+    {latest_line}
+    <form method="post" action="/batteries/{battery["id"]}/test">
+      <button type="submit">Test this battery</button>
+    </form>
+    <form method="post" action="/batteries/{battery["id"]}/location">
+      <input type="hidden" name="location" value="{other}">
+      <button class="secondary" type="submit">It is actually {location_text(other).lower()}</button>
+    </form>
+    """
+    return page(battery["label"], body)
+
+
+def readings_html(test: dict) -> str:
+    return (
+        "<p>Open circuit "
+        f"{millivolts(test['open_circuit_mv'])}</p>"
+        "<p>10 ohm load "
+        f"{milliamps(test['load_10_ohm_ma'])}</p>"
+        "<p>0.5 ohm load "
+        f"{milliamps(test['load_05_ohm_ma'])}</p>"
+    )
+
+
+def test_page(test_id: uuid.UUID) -> HTMLResponse:
+    with connect() as conn:
+        test = conn.execute(
+            """
+            select t.*, b.label
+            from tests t
+            join batteries b on b.id = t.battery_id
+            where t.id = %s
+            """,
+            (test_id,),
+        ).fetchone()
+    if test is None:
+        raise HTTPException(404, "No such test")
+    if test["status"] == "pending":
+        body = f"""
+        <h1>Testing battery {html.escape(test["label"])}</h1>
+        <p>Waiting for the tester.</p>
+        """
+        return page("Testing", body, refresh=True)
+    status_text = {
+        "passed": "Passed",
+        "failed": "Failed",
+        "timed_out": "No answer",
+    }[test["status"]]
+    kind = "bad" if test["status"] != "passed" else ""
+    moved = ""
+    if test["status"] == "passed":
+        destination = other_location(test["location_at_request"])
+        verb = (
+            "I took it off the charger"
+            if destination == "off_charger"
+            else "I put it on a charger"
+        )
+        moved = f"""
+        <form method="post" action="/tests/{test["id"]}/moved">
+          <button type="submit">{verb}</button>
+        </form>
+        """
+    body = f"""
+    <p><a href="/batteries/{test["battery_id"]}">Battery {html.escape(test["label"])}</a></p>
+    <h1>{status_text}</h1>
+    <div class="instruction {kind}"><p>{html.escape(test["instruction"] or "")}</p></div>
+    {readings_html(test)}
+    {moved}
+    """
+    return page(test["label"], body)
+
+
+def judge(payload: dict) -> bool:
+    if "ok" in payload and payload["ok"] is not None:
+        return bool(payload["ok"])
+    reading = payload.get("open_circuit_mv")
+    if reading is None:
+        return False
+    return int(reading) >= MIN_OPEN_CIRCUIT_MV
+
+
+def optional_int(payload: dict, key: str) -> int | None:
+    value = payload.get(key)
+    if value is None or value == "":
+        return None
+    return int(value)
+
+
+def finish_test(test_id: uuid.UUID, payload: dict) -> None:
+    passed = judge(payload)
+    with connect() as conn:
+        row = conn.execute(
+            """
+            select t.status, t.location_at_request, b.label
+            from tests t
+            join batteries b on b.id = t.battery_id
+            where t.id = %s
+            """,
+            (test_id,),
+        ).fetchone()
+        if row is None or row["status"] != "pending":
+            conn.rollback()
+            return
+        text = instruction_for(row["label"], row["location_at_request"], passed, False)
+        conn.execute(
+            """
+            update tests
+            set status = %s,
+                instruction = %s,
+                open_circuit_mv = %s,
+                load_10_ohm_ma = %s,
+                load_05_ohm_ma = %s,
+                raw = %s,
+                finished_at = now()
+            where id = %s and status = 'pending'
+            """,
+            (
+                "passed" if passed else "failed",
+                text,
+                optional_int(payload, "open_circuit_mv"),
+                optional_int(payload, "load_10_ohm_ma"),
+                optional_int(payload, "load_05_ohm_ma"),
+                json.dumps(payload),
+                test_id,
+            ),
+        )
+        conn.commit()
+
+
+def handle_result(data: bytes) -> None:
+    try:
+        payload = json.loads(data.decode())
+        test_id = uuid.UUID(str(payload["test_id"]))
+    except (ValueError, KeyError, UnicodeError, json.JSONDecodeError):
+        return
+    try:
+        finish_test(test_id, payload)
+    except (TypeError, ValueError):
+        return
+
+
+def sweep_timeouts() -> None:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            select t.id, t.location_at_request, b.label
+            from tests t
+            join batteries b on b.id = t.battery_id
+            where t.status = 'pending'
+              and t.requested_at < now() - make_interval(secs => %s)
+            """,
+            (TEST_TIMEOUT_S,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                update tests
+                set status = 'timed_out',
+                    instruction = %s,
+                    finished_at = now()
+                where id = %s and status = 'pending'
+                """,
+                (
+                    instruction_for(row["label"], row["location_at_request"], False, True),
+                    row["id"],
+                ),
+            )
+        conn.commit()
+
+
+async def nats_main() -> None:
+    global _nats_loop, _nats_client
+    _nats_loop = asyncio.get_running_loop()
+    _nats_client = await nats.connect(NATS_URL)
+
+    async def on_message(msg) -> None:
+        handle_result(msg.data)
+
+    await _nats_client.subscribe(RESULT_SUBJECT, cb=on_message)
+    while not _stop.is_set():
+        sweep_timeouts()
+        await asyncio.sleep(1)
+    await _nats_client.drain()
+
+
+def start_nats() -> None:
+    global _thread
+
+    def runner() -> None:
+        asyncio.run(nats_main())
+
+    _thread = threading.Thread(target=runner, name="nats", daemon=True)
+    _thread.start()
+
+
+def publish_request(payload: dict) -> None:
+    if _nats_client is None or _nats_loop is None:
+        raise RuntimeError("NATS is not connected")
+    future = asyncio.run_coroutine_threadsafe(
+        _nats_client.publish(REQUEST_SUBJECT, json.dumps(payload).encode()),
+        _nats_loop,
+    )
+    future.result(timeout=3)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    apply_schema()
+    start_nats()
+    yield
+    _stop.set()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return home_page()
+
+
+@app.post("/batteries")
+def add_battery(label: str = Form(...)):
+    clean = " ".join(label.split())
+    if not clean or len(clean) > 32:
+        raise HTTPException(400, "Battery label must be 1 to 32 characters")
+    battery_id = uuid.uuid4()
+    try:
+        with connect() as conn:
+            conn.execute(
+                """
+                insert into batteries (id, label, location)
+                values (%s, %s, 'on_charger')
+                """,
+                (battery_id, clean),
+            )
+            conn.commit()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "That battery label already exists") from None
+    return RedirectResponse(f"/batteries/{battery_id}", status_code=303)
+
+
+@app.get("/batteries/{battery_id}", response_class=HTMLResponse)
+def show_battery(battery_id: uuid.UUID):
+    return battery_page(battery_id)
+
+
+@app.post("/batteries/{battery_id}/location")
+def correct_location(battery_id: uuid.UUID, location: str = Form(...)):
+    if location not in ("on_charger", "off_charger"):
+        raise HTTPException(400, "Unknown place")
+    with connect() as conn:
+        updated = conn.execute(
+            """
+            update batteries
+            set location = %s, updated_at = now()
+            where id = %s
+            """,
+            (location, battery_id),
+        )
+        conn.commit()
+        if updated.rowcount == 0:
+            raise HTTPException(404, "No such battery")
+    return RedirectResponse(f"/batteries/{battery_id}", status_code=303)
+
+
+@app.post("/batteries/{battery_id}/test")
+def start_test(battery_id: uuid.UUID):
+    test_id = uuid.uuid4()
+    with connect() as conn:
+        battery = conn.execute(
+            "select id, label, location from batteries where id = %s",
+            (battery_id,),
+        ).fetchone()
+        if battery is None:
+            raise HTTPException(404, "No such battery")
+        try:
+            conn.execute(
+                """
+                insert into tests (id, battery_id, location_at_request, status)
+                values (%s, %s, %s, 'pending')
+                """,
+                (test_id, battery_id, battery["location"]),
+            )
+            conn.commit()
+        except psycopg.errors.UniqueViolation:
+            conn.rollback()
+            raise HTTPException(409, "A test is already running") from None
+    payload = {
+        "test_id": str(test_id),
+        "battery_id": str(battery["id"]),
+        "label": battery["label"],
+        "location": battery["location"],
+    }
+    try:
+        publish_request(payload)
+    except Exception:
+        with connect() as conn:
+            conn.execute(
+                """
+                update tests
+                set status = 'failed',
+                    instruction = %s,
+                    finished_at = now()
+                where id = %s
+                """,
+                (
+                    f"Could not reach the tester. Leave battery {battery['label']} where it is.",
+                    test_id,
+                ),
+            )
+            conn.commit()
+    return RedirectResponse(f"/tests/{test_id}", status_code=303)
+
+
+@app.get("/tests/{test_id}", response_class=HTMLResponse)
+def show_test(test_id: uuid.UUID):
+    return test_page(test_id)
+
+
+@app.post("/tests/{test_id}/moved")
+def mark_moved(test_id: uuid.UUID):
+    with connect() as conn:
+        test = conn.execute(
+            """
+            select id, battery_id, status, location_at_request
+            from tests
+            where id = %s
+            """,
+            (test_id,),
+        ).fetchone()
+        if test is None:
+            raise HTTPException(404, "No such test")
+        if test["status"] != "passed":
+            raise HTTPException(409, "This test did not allow a move")
+        destination = other_location(test["location_at_request"])
+        conn.execute(
+            """
+            update batteries
+            set location = %s, updated_at = now()
+            where id = %s
+            """,
+            (destination, test["battery_id"]),
+        )
+        conn.commit()
+    return RedirectResponse(f"/batteries/{test['battery_id']}", status_code=303)

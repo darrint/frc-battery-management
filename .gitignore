@@ -7,3 +7,5 @@ result
 .history/
 *.kicad_prl
 fp-info-cache
+management/.local/
+management/__pycache__/

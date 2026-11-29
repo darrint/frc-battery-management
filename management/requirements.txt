@@ -1,0 +1,5 @@
+fastapi==0.136.1
+uvicorn==0.38.0
+python-multipart==0.0.22
+psycopg[binary]==3.3.4
+nats-py==2.14.0
