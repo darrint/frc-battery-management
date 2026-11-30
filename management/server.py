@@ -11,9 +11,12 @@ NATS subjects, with no authentication in this initial run:
     location is "on_charger" or "off_charger".
 
   battery.test.result
-    {"test_id", "open_circuit_mv", "load_10_ohm_ma", "load_05_ohm_ma", "ok"}
+    {"test_id", "open_circuit_mv", "load_10_ohm_ma", "load_05_ohm_ma",
+     "load_10_ohm", "load_05_ohm", "ok"}
+    Each load list is {"t_ms", "uv"} samples for that 0.5 s pulse.
     "ok" is optional. When it is missing, an open-circuit reading of at
     least 12000 mV passes. That floor is a placeholder for a 12 V pack.
+    The averages can be left out; they are computed from the samples.
 
 Postgres is the record. A pass does not move the battery by itself. The
 person taps that they moved it, and only then does the stored place change.
@@ -171,6 +174,14 @@ def page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
     }}
     .bad {{ border-left-color: #8a3b2a; }}
     .foot {{ margin-top: 2rem; color: #5c564c; font-size: 0.9rem; }}
+    svg.chart {{
+      width: 100%;
+      height: auto;
+      background: white;
+      border: 1px solid #d9d2c5;
+      border-radius: 12px;
+    }}
+    h2 {{ font-size: 1.1rem; margin: 1.2rem 0 0.4rem; }}
   </style>
 </head>
 <body>
@@ -250,7 +261,95 @@ def battery_page(battery_id: uuid.UUID) -> HTMLResponse:
     return page(battery["label"], body)
 
 
+# NOYITO 30 A / 75 mV shunt: 2.5 mΩ, so microvolts * 0.4 is milliamps.
+UV_TO_MA = 0.4
+
+
+def stored_payload(test: dict) -> dict:
+    raw = test.get("raw")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def sample_points(samples) -> list[tuple[int, float]]:
+    if not isinstance(samples, list):
+        return []
+    points = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        try:
+            points.append((int(sample["t_ms"]), int(sample["uv"]) * UV_TO_MA))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points
+
+
+def mean_ma(points: list[tuple[int, float]]) -> int | None:
+    if not points:
+        return None
+    return int(round(sum(value for _, value in points) / len(points)))
+
+
+def chart_svg(points: list[tuple[int, float]]) -> str:
+    if len(points) < 2:
+        return "<p>Not enough samples to draw.</p>"
+    width = 640
+    height = 220
+    pad_x = 52
+    pad_y = 24
+    times = [point[0] for point in points]
+    values = [point[1] for point in points]
+    t0, t1 = min(times), max(times)
+    y0, y1 = min(values), max(values)
+    if t1 == t0:
+        t1 = t0 + 1
+    if y1 == y0:
+        y0 -= 1
+        y1 += 1
+    span_t = t1 - t0
+    span_y = y1 - y0
+
+    def x_of(t_ms: int) -> float:
+        return pad_x + (t_ms - t0) / span_t * (width - pad_x - 12)
+
+    def y_of(milliamps: float) -> float:
+        return height - pad_y - (milliamps - y0) / span_y * (height - pad_y - 12)
+
+    poly = " ".join(f"{x_of(t_ms):.1f},{y_of(value):.1f}" for t_ms, value in points)
+    use_amps = max(abs(y0), abs(y1)) >= 1000
+
+    def y_label(milliamps: float) -> str:
+        if use_amps:
+            return f"{milliamps / 1000:.2f} A"
+        return f"{milliamps:.0f} mA"
+
+    return f"""
+    <svg class="chart" viewBox="0 0 {width} {height}" role="img">
+      <line x1="{pad_x}" y1="{pad_y - 8}" x2="{pad_x}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      <line x1="{pad_x}" y1="{height - pad_y}" x2="{width - 8}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      <polyline fill="none" stroke="#1f4b3a" stroke-width="2" points="{poly}"/>
+      <text x="4" y="{y_of(y1) + 4}" font-size="14" fill="#5c564c">{html.escape(y_label(y1))}</text>
+      <text x="4" y="{height - pad_y}" font-size="14" fill="#5c564c">{html.escape(y_label(y0))}</text>
+      <text x="{pad_x}" y="{height - 6}" font-size="14" fill="#5c564c">{t0} ms</text>
+      <text x="{width - 70}" y="{height - 6}" font-size="14" fill="#5c564c">{t1} ms</text>
+    </svg>
+    """
+
+
 def readings_html(test: dict) -> str:
+    payload = stored_payload(test)
+    charts = []
+    for title, key in (("10 ohm load", "load_10_ohm"), ("0.5 ohm load", "load_05_ohm")):
+        points = sample_points(payload.get(key))
+        if not points:
+            continue
+        charts.append(f"<h2>{title}</h2>{chart_svg(points)}")
+    graph = "\n".join(charts)
     return (
         "<p>Open circuit "
         f"{millivolts(test['open_circuit_mv'])}</p>"
@@ -258,6 +357,7 @@ def readings_html(test: dict) -> str:
         f"{milliamps(test['load_10_ohm_ma'])}</p>"
         "<p>0.5 ohm load "
         f"{milliamps(test['load_05_ohm_ma'])}</p>"
+        f"{graph}"
     )
 
 
@@ -341,6 +441,12 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
             conn.rollback()
             return
         text = instruction_for(row["label"], row["location_at_request"], passed, False)
+        ma_10 = optional_int(payload, "load_10_ohm_ma")
+        ma_05 = optional_int(payload, "load_05_ohm_ma")
+        if ma_10 is None:
+            ma_10 = mean_ma(sample_points(payload.get("load_10_ohm")))
+        if ma_05 is None:
+            ma_05 = mean_ma(sample_points(payload.get("load_05_ohm")))
         conn.execute(
             """
             update tests
@@ -357,8 +463,8 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
                 "passed" if passed else "failed",
                 text,
                 optional_int(payload, "open_circuit_mv"),
-                optional_int(payload, "load_10_ohm_ma"),
-                optional_int(payload, "load_05_ohm_ma"),
+                ma_10,
+                ma_05,
                 json.dumps(payload),
                 test_id,
             ),

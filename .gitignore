@@ -9,3 +9,4 @@ result
 fp-info-cache
 management/.local/
 management/__pycache__/
+firmware/main/wifi_local.h
