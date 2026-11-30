@@ -296,32 +296,36 @@ def mean_ma(points: list[tuple[int, float]]) -> int | None:
 
 
 def chart_svg(points: list[tuple[int, float]]) -> str:
-    if len(points) < 2:
-        return "<p>Not enough samples to draw.</p>"
+    """Current against a fixed 0–500 ms pulse, with zero at the bottom.
+
+    Scaling to the samples alone turns two nearby readings into a line
+    that fills the whole chart. Zero and the full pulse width keep a
+    short or sparse trace in proportion.
+    """
+    if not points:
+        return ""
     width = 640
     height = 220
-    pad_x = 52
-    pad_y = 24
-    times = [point[0] for point in points]
-    values = [point[1] for point in points]
-    t0, t1 = min(times), max(times)
-    y0, y1 = min(values), max(values)
-    if t1 == t0:
-        t1 = t0 + 1
-    if y1 == y0:
-        y0 -= 1
-        y1 += 1
-    span_t = t1 - t0
-    span_y = y1 - y0
+    pad_x = 58
+    pad_y = 28
+    t1 = max(500, max(point[0] for point in points))
+    peak = max(point[1] for point in points)
+    floor = min(0.0, min(point[1] for point in points))
+    y_top = max(peak * 1.15, 1.0)
+    span_y = y_top - floor
 
     def x_of(t_ms: int) -> float:
-        return pad_x + (t_ms - t0) / span_t * (width - pad_x - 12)
+        return pad_x + t_ms / t1 * (width - pad_x - 16)
 
     def y_of(milliamps: float) -> float:
-        return height - pad_y - (milliamps - y0) / span_y * (height - pad_y - 12)
+        return height - pad_y - (milliamps - floor) / span_y * (height - pad_y - 16)
 
     poly = " ".join(f"{x_of(t_ms):.1f},{y_of(value):.1f}" for t_ms, value in points)
-    use_amps = max(abs(y0), abs(y1)) >= 1000
+    dots = "\n".join(
+        f'<circle cx="{x_of(t_ms):.1f}" cy="{y_of(value):.1f}" r="3.5" fill="#1f4b3a"/>'
+        for t_ms, value in points
+    )
+    use_amps = y_top >= 1000
 
     def y_label(milliamps: float) -> str:
         if use_amps:
@@ -330,15 +334,61 @@ def chart_svg(points: list[tuple[int, float]]) -> str:
 
     return f"""
     <svg class="chart" viewBox="0 0 {width} {height}" role="img">
-      <line x1="{pad_x}" y1="{pad_y - 8}" x2="{pad_x}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      <line x1="{pad_x}" y1="12" x2="{pad_x}" y2="{height - pad_y}" stroke="#b7b0a4"/>
       <line x1="{pad_x}" y1="{height - pad_y}" x2="{width - 8}" y2="{height - pad_y}" stroke="#b7b0a4"/>
       <polyline fill="none" stroke="#1f4b3a" stroke-width="2" points="{poly}"/>
-      <text x="4" y="{y_of(y1) + 4}" font-size="14" fill="#5c564c">{html.escape(y_label(y1))}</text>
-      <text x="4" y="{height - pad_y}" font-size="14" fill="#5c564c">{html.escape(y_label(y0))}</text>
-      <text x="{pad_x}" y="{height - 6}" font-size="14" fill="#5c564c">{t0} ms</text>
+      {dots}
+      <text x="4" y="24" font-size="14" fill="#5c564c">{html.escape(y_label(y_top))}</text>
+      <text x="4" y="{height - pad_y}" font-size="14" fill="#5c564c">{html.escape(y_label(floor))}</text>
+      <text x="{pad_x}" y="{height - 6}" font-size="14" fill="#5c564c">0 ms</text>
       <text x="{width - 70}" y="{height - 6}" font-size="14" fill="#5c564c">{t1} ms</text>
     </svg>
+    <p class="where">{len(points)} samples</p>
     """
+
+
+def estimate_resistance(
+    open_circuit_mv: int | None,
+    payload: dict,
+    ma_10: int | None,
+    ma_05: int | None,
+) -> tuple[int | None, str | None]:
+    """Ohms inside the battery, from open-circuit voltage and one load.
+
+    Terminal voltage during the pulse is taken as current times the load
+    resistance. The 0.5 ohm pulse is used when it actually drew current.
+    A MOSFET that is only partly on makes this number look high.
+    """
+    if open_circuit_mv is None or open_circuit_mv <= 0:
+        return None, None
+    voc = open_circuit_mv / 1000
+    choices = (
+        (0.5, "load_05_ohm", ma_05, 100, "0.5 ohm"),
+        (10.0, "load_10_ohm", ma_10, 20, "10 ohm"),
+    )
+    for ohms, key, reported_ma, minimum_ma, name in choices:
+        points = sample_points(payload.get(key))
+        current_ma = reported_ma if reported_ma is not None else mean_ma(points)
+        if current_ma is None or current_ma < minimum_ma:
+            continue
+        amps = current_ma / 1000
+        sag = voc - amps * ohms
+        if sag <= 0:
+            continue
+        return int(round(sag / amps * 1000)), name
+    return None, None
+
+
+def resistance_text(milliohm: int | None, load_name: str | None) -> str:
+    if milliohm is None:
+        return "Internal resistance was not estimated."
+    if milliohm >= 1000:
+        shown = f"{milliohm / 1000:.2f} Ω"
+    else:
+        shown = f"{milliohm} mΩ"
+    if load_name:
+        return f"Internal resistance {shown}, from the {load_name} load."
+    return f"Internal resistance {shown}."
 
 
 def readings_html(test: dict) -> str:
@@ -357,6 +407,7 @@ def readings_html(test: dict) -> str:
         f"{milliamps(test['load_10_ohm_ma'])}</p>"
         "<p>0.5 ohm load "
         f"{milliamps(test['load_05_ohm_ma'])}</p>"
+        f"<p>{html.escape(resistance_text(test.get('internal_resistance_milliohm'), test.get('resistance_load')))}</p>"
         f"{graph}"
     )
 
@@ -447,6 +498,10 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
             ma_10 = mean_ma(sample_points(payload.get("load_10_ohm")))
         if ma_05 is None:
             ma_05 = mean_ma(sample_points(payload.get("load_05_ohm")))
+        open_circuit_mv = optional_int(payload, "open_circuit_mv")
+        resistance_milliohm, resistance_load = estimate_resistance(
+            open_circuit_mv, payload, ma_10, ma_05
+        )
         conn.execute(
             """
             update tests
@@ -456,16 +511,20 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
                 load_10_ohm_ma = %s,
                 load_05_ohm_ma = %s,
                 raw = %s,
+                internal_resistance_milliohm = %s,
+                resistance_load = %s,
                 finished_at = now()
             where id = %s and status = 'pending'
             """,
             (
                 "passed" if passed else "failed",
                 text,
-                optional_int(payload, "open_circuit_mv"),
+                open_circuit_mv,
                 ma_10,
                 ma_05,
                 json.dumps(payload),
+                resistance_milliohm,
+                resistance_load,
                 test_id,
             ),
         )

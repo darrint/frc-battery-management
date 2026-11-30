@@ -17,8 +17,13 @@ create table if not exists tests (
     load_10_ohm_ma integer,
     load_05_ohm_ma integer,
     raw jsonb,
+    internal_resistance_milliohm integer,
+    resistance_load text,
     requested_at timestamptz not null default now(),
     finished_at timestamptz
 );
+
+alter table tests add column if not exists internal_resistance_milliohm integer;
+alter table tests add column if not exists resistance_load text;
 
 create unique index if not exists tests_one_pending on tests ((true)) where status = 'pending';
