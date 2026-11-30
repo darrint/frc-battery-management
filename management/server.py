@@ -31,6 +31,7 @@ import os
 import socket
 import threading
 import uuid
+from datetime import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -221,38 +222,172 @@ def home_page() -> HTMLResponse:
     return page("Batteries", body)
 
 
+def ohms_text(milliohm: int | None) -> str:
+    if milliohm is None:
+        return "not estimated"
+    if milliohm >= 1000:
+        return f"{milliohm / 1000:.2f} Ω"
+    return f"{milliohm} mΩ"
+
+
+def move_text(location: str) -> str:
+    if location == "on_charger":
+        return "Take off"
+    return "Put on"
+
+
+def short_when(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    if value.tzinfo is not None:
+        value = value.astimezone()
+    return value.strftime("%b %-d, %-I:%M %p")
+
+
+def signed_change(newer: int | None, older: int | None, show) -> str | None:
+    if newer is None or older is None:
+        return None
+    delta = newer - older
+    if delta == 0:
+        return "unchanged"
+    direction = "up" if delta > 0 else "down"
+    return f"{direction} {show(abs(delta))}"
+
+
+def history_svg(values: list[float], label) -> str:
+    """One point per test. Zero stays at the bottom so one odd point stays small."""
+    if not values:
+        return ""
+    width = 640
+    height = 180
+    pad_x = 58
+    pad_y = 28
+    peak = max(values)
+    floor = min(0.0, min(values))
+    top = max(peak * 1.15, floor + 1.0)
+
+    def x_of(index: int) -> float:
+        if len(values) == 1:
+            return pad_x + (width - pad_x - 16) / 2
+        return pad_x + index / (len(values) - 1) * (width - pad_x - 16)
+
+    def y_of(value: float) -> float:
+        return height - pad_y - (value - floor) / (top - floor) * (height - pad_y - 16)
+
+    poly = " ".join(f"{x_of(i):.1f},{y_of(value):.1f}" for i, value in enumerate(values))
+    dots = "\n".join(
+        f'<circle cx="{x_of(i):.1f}" cy="{y_of(value):.1f}" r="4" fill="#1f4b3a"/>'
+        for i, value in enumerate(values)
+    )
+    return f"""
+    <svg class="chart" viewBox="0 0 {width} {height}" role="img">
+      <line x1="{pad_x}" y1="12" x2="{pad_x}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      <line x1="{pad_x}" y1="{height - pad_y}" x2="{width - 8}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      <polyline fill="none" stroke="#1f4b3a" stroke-width="2" points="{poly}"/>
+      {dots}
+      <text x="4" y="24" font-size="14" fill="#5c564c">{html.escape(label(top))}</text>
+      <text x="4" y="{height - pad_y}" font-size="14" fill="#5c564c">{html.escape(label(floor))}</text>
+      <text x="{pad_x}" y="{height - 6}" font-size="14" fill="#5c564c">older</text>
+      <text x="{width - 70}" y="{height - 6}" font-size="14" fill="#5c564c">newer</text>
+    </svg>
+    """
+
+
+def battery_history(battery_id: uuid.UUID) -> list[dict]:
+    with connect() as conn:
+        return conn.execute(
+            """
+            select id, open_circuit_mv, internal_resistance_milliohm,
+                   resistance_load, location_at_request, requested_at
+            from tests
+            where battery_id = %s and status in ('passed', 'failed')
+            order by requested_at desc
+            limit 12
+            """,
+            (battery_id,),
+        ).fetchall()
+
+
+def history_html(tests: list[dict]) -> str:
+    if not tests:
+        return "<p class=\"where\">No finished tests yet.</p>"
+    latest = tests[0]
+    previous = tests[1] if len(tests) > 1 else None
+    voltage_change = None
+    resistance_change = None
+    if previous is not None:
+        voltage_change = signed_change(
+            latest["open_circuit_mv"], previous["open_circuit_mv"], millivolts
+        )
+        resistance_change = signed_change(
+            latest["internal_resistance_milliohm"],
+            previous["internal_resistance_milliohm"],
+            ohms_text,
+        )
+    change_bits = []
+    if voltage_change:
+        change_bits.append(f"Open circuit {voltage_change}.")
+    if resistance_change:
+        change_bits.append(f"Resistance {resistance_change}.")
+    change = f"<p>{html.escape(' '.join(change_bits))}</p>" if change_bits else ""
+    summary = (
+        f"<p><a href=\"/tests/{latest['id']}\">"
+        f"{html.escape(millivolts(latest['open_circuit_mv']))} open circuit. "
+        f"{html.escape(resistance_text(latest['internal_resistance_milliohm'], latest['resistance_load']))}"
+        f"</a></p>{change}"
+    )
+
+    chronological = list(reversed(tests))
+    volts = [
+        row["open_circuit_mv"] / 1000
+        for row in chronological
+        if row["open_circuit_mv"] is not None
+    ]
+    ohms = [
+        float(row["internal_resistance_milliohm"])
+        for row in chronological
+        if row["internal_resistance_milliohm"] is not None
+    ]
+    charts = ""
+    if volts:
+        charts += "<h2>Open circuit</h2>" + history_svg(
+            volts, lambda value: f"{value:.2f} V"
+        )
+    if ohms:
+        charts += "<h2>Internal resistance</h2>" + history_svg(
+            ohms, lambda value: ohms_text(int(round(value)))
+        )
+
+    rows = []
+    for row in tests:
+        rows.append(
+            f'<a class="card" href="/tests/{row["id"]}">'
+            f"<strong>{html.escape(short_when(row['requested_at']))}</strong>"
+            f"<p>{move_text(row['location_at_request'])}</p>"
+            f"<p class=\"where\">{html.escape(millivolts(row['open_circuit_mv']))}, "
+            f"{html.escape(ohms_text(row['internal_resistance_milliohm']))}</p>"
+            f"</a>"
+        )
+    return summary + charts + "<h2>Recent tests</h2>" + "\n".join(rows)
+
+
 def battery_page(battery_id: uuid.UUID) -> HTMLResponse:
     with connect() as conn:
         battery = conn.execute(
             "select id, label, location from batteries where id = %s",
             (battery_id,),
         ).fetchone()
-        latest = conn.execute(
-            """
-            select id, status, instruction, requested_at
-            from tests
-            where battery_id = %s
-            order by requested_at desc
-            limit 1
-            """,
-            (battery_id,),
-        ).fetchone()
     if battery is None:
         raise HTTPException(404, "No such battery")
-    latest_line = ""
-    if latest is not None:
-        latest_line = (
-            f'<p><a href="/tests/{latest["id"]}">Last test: {html.escape(latest["status"])}</a></p>'
-        )
     other = other_location(battery["location"])
     body = f"""
     <p><a href="/">All batteries</a></p>
     <h1>Battery {html.escape(battery["label"])}</h1>
     <p class="where">{location_text(battery["location"])}</p>
-    {latest_line}
     <form method="post" action="/batteries/{battery["id"]}/test">
       <button type="submit">Test this battery</button>
     </form>
+    {history_html(battery_history(battery_id))}
     <form method="post" action="/batteries/{battery["id"]}/location">
       <input type="hidden" name="location" value="{other}">
       <button class="secondary" type="submit">It is actually {location_text(other).lower()}</button>
