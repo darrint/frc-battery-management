@@ -6,6 +6,10 @@ has no button on this path.
 
 NATS subjects, with no authentication in this initial run:
 
+  battery.voltage
+    {"open_circuit_mv"} about 5 times a second while the tester is idle.
+    A load pulse is not open circuit, so the stream pauses during a test.
+
   battery.test.request
     {"test_id", "battery_id", "label", "location"}
     location is "on_charger" or "off_charger".
@@ -30,6 +34,7 @@ import json
 import os
 import socket
 import threading
+import time
 import uuid
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -47,6 +52,8 @@ DATABASE_URL = os.environ.get(
 NATS_URL = os.environ.get("NATS_URL", "nats://127.0.0.1:4222")
 REQUEST_SUBJECT = "battery.test.request"
 RESULT_SUBJECT = "battery.test.result"
+VOLTAGE_SUBJECT = "battery.voltage"
+VOLTAGE_STALE_MS = 1000
 MIN_OPEN_CIRCUIT_MV = 12_000
 TEST_TIMEOUT_S = 20
 
@@ -56,6 +63,8 @@ _nats_loop: asyncio.AbstractEventLoop | None = None
 _nats_client = None
 _stop = threading.Event()
 _thread: threading.Thread | None = None
+_voltage_lock = threading.Lock()
+_voltage = {"open_circuit_mv": None, "at": None}
 
 
 def connect():
@@ -174,6 +183,15 @@ def page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
       margin: 1rem 0;
     }}
     .bad {{ border-left-color: #8a3b2a; }}
+    .live {{
+      position: sticky;
+      top: 0;
+      background: #1f4b3a;
+      color: white;
+      margin: -1.25rem -1rem 1rem;
+      padding: 0.7rem 1rem;
+    }}
+    .live.stale {{ background: #5c564c; }}
     .foot {{ margin-top: 2rem; color: #5c564c; font-size: 0.9rem; }}
     svg.chart {{
       width: 100%;
@@ -187,8 +205,36 @@ def page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
 </head>
 <body>
   <main>
+    <p id="live-voltage" class="live">Open circuit …</p>
     {body}
   </main>
+  <script>
+    async function refreshVoltage() {{
+      const el = document.getElementById("live-voltage");
+      try {{
+        const response = await fetch("/voltage");
+        const reading = await response.json();
+        if (reading.open_circuit_mv == null) {{
+          el.textContent = "Open circuit —";
+          el.className = "live stale";
+          return;
+        }}
+        const volts = (reading.open_circuit_mv / 1000).toFixed(2);
+        if (reading.age_ms > {VOLTAGE_STALE_MS}) {{
+          el.textContent = "Open circuit " + volts + " V, not live";
+          el.className = "live stale";
+        }} else {{
+          el.textContent = "Open circuit " + volts + " V";
+          el.className = "live";
+        }}
+      }} catch (error) {{
+        el.textContent = "Open circuit —";
+        el.className = "live stale";
+      }}
+    }}
+    refreshVoltage();
+    setInterval(refreshVoltage, 200);
+  </script>
 </body>
 </html>
 """
@@ -566,6 +612,17 @@ def test_page(test_id: uuid.UUID) -> HTMLResponse:
         <p>Waiting for the tester.</p>
         """
         return page("Testing", body, refresh=True)
+    finished = test["finished_at"]
+    if (
+        test["status"] == "timed_out"
+        and finished is not None
+        and (datetime.now(finished.tzinfo) - finished).total_seconds() < 60
+    ):
+        body = f"""
+        <h1>Testing battery {html.escape(test["label"])}</h1>
+        <p>The tester is late. Still waiting for the measurement.</p>
+        """
+        return page("Testing", body, refresh=True)
     status_text = {
         "passed": "Passed",
         "failed": "Failed",
@@ -623,7 +680,7 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
             """,
             (test_id,),
         ).fetchone()
-        if row is None or row["status"] != "pending":
+        if row is None or row["status"] not in ("pending", "timed_out"):
             conn.rollback()
             return
         text = instruction_for(row["label"], row["location_at_request"], passed, False)
@@ -649,7 +706,7 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
                 internal_resistance_milliohm = %s,
                 resistance_load = %s,
                 finished_at = now()
-            where id = %s and status = 'pending'
+            where id = %s and status in ('pending', 'timed_out')
             """,
             (
                 "passed" if passed else "failed",
@@ -664,6 +721,17 @@ def finish_test(test_id: uuid.UUID, payload: dict) -> None:
             ),
         )
         conn.commit()
+
+
+def handle_voltage(data: bytes) -> None:
+    try:
+        payload = json.loads(data.decode())
+        millivolts = int(payload["open_circuit_mv"])
+    except (ValueError, KeyError, UnicodeError, json.JSONDecodeError):
+        return
+    with _voltage_lock:
+        _voltage["open_circuit_mv"] = millivolts
+        _voltage["at"] = time.monotonic()
 
 
 def handle_result(data: bytes) -> None:
@@ -715,7 +783,11 @@ async def nats_main() -> None:
     async def on_message(msg) -> None:
         handle_result(msg.data)
 
+    async def on_voltage(msg) -> None:
+        handle_voltage(msg.data)
+
     await _nats_client.subscribe(RESULT_SUBJECT, cb=on_message)
+    await _nats_client.subscribe(VOLTAGE_SUBJECT, cb=on_voltage)
     while not _stop.is_set():
         sweep_timeouts()
         await asyncio.sleep(1)
@@ -756,6 +828,19 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/", response_class=HTMLResponse)
 def home():
     return home_page()
+
+
+@app.get("/voltage")
+def voltage():
+    with _voltage_lock:
+        millivolts = _voltage["open_circuit_mv"]
+        seen_at = _voltage["at"]
+    if seen_at is None:
+        return {"open_circuit_mv": None, "age_ms": None}
+    return {
+        "open_circuit_mv": millivolts,
+        "age_ms": int((time.monotonic() - seen_at) * 1000),
+    }
 
 
 @app.post("/batteries")

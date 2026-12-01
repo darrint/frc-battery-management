@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +22,8 @@
 
 /* Classic ESP32 DevKit. GPIO0 is the BOOT button. GPIO1 is the serial TX
  * pin and idles high, so the gates use two free outputs instead.
- * The ESP32 radio is 2.4 GHz only. WIFI_SSID must have a 2.4 GHz network. */
+ * The ESP32 radio is 2.4 GHz only. It tries WIFI_SSID, then WIFI_SSID_2
+ * when that access point is missing or rejects the password. */
 #define LED_GPIO GPIO_NUM_2
 #define BUTTON_GPIO GPIO_NUM_0
 #define GATE_10_OHM_GPIO GPIO_NUM_25
@@ -65,14 +67,18 @@
 #define POLL_MS 10
 #define BUTTON_HOLD_MS 30
 #define VIN_PERIOD_MS 1000
+/* Idle open-circuit readings, capped at 5 per second. */
+#define VIN_STREAM_MS 200
 #define PULSE_US 500000
 #define PULSE_GAP_MS 200
 #define MAX_SAMPLES 96
 #define TEST_ID_LEN 40
 #define WIFI_CONNECTED_BIT BIT0
+#define NATS_READY_BIT BIT1
 
 #define REQUEST_SUBJECT "battery.test.request"
 #define RESULT_SUBJECT "battery.test.result"
+#define VOLTAGE_SUBJECT "battery.voltage"
 
 static const char *TAG = "ads1115";
 
@@ -377,24 +383,50 @@ static bool append_samples(int *used, const shunt_sample_t *samples, int count)
     return append_fmt(used, "]");
 }
 
-static bool send_all(const char *data, int len)
+/* Caller holds s_tx_lock. A stalled send must not sit here for the whole
+ * TCP retry schedule: SO_SNDTIMEO bounds it, then the socket is shut down
+ * so the NATS task reconnects. */
+static bool nats_send_locked(const char *data, int len)
 {
-    if (s_nats_fd < 0) {
+    int sent = 0;
+    while (sent < len) {
+        int n = send(s_nats_fd, data + sent, (size_t)(len - sent), 0);
+        if (n <= 0) {
+            xEventGroupClearBits(s_wifi_events, NATS_READY_BIT);
+            if (s_nats_fd >= 0) {
+                shutdown(s_nats_fd, SHUT_RDWR);
+            }
+            return false;
+        }
+        sent += n;
+    }
+    return true;
+}
+
+static bool nats_send_text(const char *text)
+{
+    if (xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return false;
+    }
+    bool ok = s_nats_fd >= 0 && nats_send_locked(text, (int)strlen(text));
+    xSemaphoreGive(s_tx_lock);
+    return ok;
+}
+
+/* One lock covers the whole PUB frame so a PONG cannot land between the
+ * header and the body. That split makes the server drop the connection. */
+static bool nats_publish(const char *subject, const char *body, int body_len)
+{
+    char header[80];
+    int header_len = snprintf(header, sizeof(header), "PUB %s %d\r\n", subject, body_len);
+    if (header_len < 0 || header_len >= (int)sizeof(header)) {
         return false;
     }
     if (xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
         return false;
     }
-    int sent = 0;
-    bool ok = true;
-    while (sent < len) {
-        int n = send(s_nats_fd, data + sent, (size_t)(len - sent), 0);
-        if (n <= 0) {
-            ok = false;
-            break;
-        }
-        sent += n;
-    }
+    bool ok = s_nats_fd >= 0 && nats_send_locked(header, header_len) &&
+              nats_send_locked(body, body_len) && nats_send_locked("\r\n", 2);
     xSemaphoreGive(s_tx_lock);
     return ok;
 }
@@ -426,13 +458,30 @@ static void publish_result(const char *test_id, bool failed, bool have_vin, int3
         return;
     }
 
-    char header[64];
-    int header_len = snprintf(header, sizeof(header), "PUB %s %d\r\n", RESULT_SUBJECT, used);
-    if (header_len < 0 || !send_all(header, header_len) || !send_all(s_json, used) || !send_all("\r\n", 2)) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        EventBits_t ready = xEventGroupWaitBits(
+            s_wifi_events, NATS_READY_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
+        if ((ready & NATS_READY_BIT) != 0 && nats_publish(RESULT_SUBJECT, s_json, used)) {
+            ESP_LOGI(TAG, "published %s (%d bytes, %d and %d samples)", test_id, used, n10, n05);
+            return;
+        }
         ESP_LOGW(TAG, "NATS publish failed for %s", test_id);
+    }
+    ESP_LOGW(TAG, "gave up publishing %s", test_id);
+}
+
+/* Idle reading only. A load pulse is not an open-circuit voltage. */
+static void publish_voltage(int32_t vin_mv)
+{
+    if ((xEventGroupGetBits(s_wifi_events) & NATS_READY_BIT) == 0) {
         return;
     }
-    ESP_LOGI(TAG, "published %s (%d bytes, %d and %d samples)", test_id, used, n10, n05);
+    char body[48];
+    int body_len = snprintf(body, sizeof(body), "{\"open_circuit_mv\":%ld}", (long)vin_mv);
+    if (body_len < 0 || body_len >= (int)sizeof(body)) {
+        return;
+    }
+    nats_publish(VOLTAGE_SUBJECT, body, body_len);
 }
 
 static void run_and_publish(const char *test_id)
@@ -519,12 +568,30 @@ static bool nats_open(void)
     if (fd < 0) {
         return false;
     }
-    if (connect(fd, (struct sockaddr *)&dest, sizeof(dest)) != 0) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        close(fd);
+        return false;
+    }
+    if (connect(fd, (struct sockaddr *)&dest, sizeof(dest)) != 0 && errno != EINPROGRESS) {
+        close(fd);
+        return false;
+    }
+    fd_set write_fds;
+    FD_ZERO(&write_fds);
+    FD_SET(fd, &write_fds);
+    struct timeval connect_wait = {.tv_sec = 3, .tv_usec = 0};
+    int ready = select(fd + 1, NULL, &write_fds, NULL, &connect_wait);
+    int so_error = 0;
+    socklen_t so_len = sizeof(so_error);
+    if (ready <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) != 0 || so_error != 0 ||
+        fcntl(fd, F_SETFL, flags) != 0) {
         close(fd);
         return false;
     }
     struct timeval wait = {.tv_sec = 2, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
     s_nats_fd = fd;
     ESP_LOGI(TAG, "NATS connected %s:%d", NATS_HOST, NATS_PORT);
     return true;
@@ -584,24 +651,34 @@ static void nats_task(void *arg)
                     "\"protocol\":1,\"name\":\"battery-tester\"}\r\n"
                     "SUB " REQUEST_SUBJECT " 1\r\n"
                     "PING\r\n";
-                if (!send_all(hello, (int)strlen(hello))) {
+                if (!nats_send_text(hello)) {
                     dead = true;
+                } else {
+                    xEventGroupSetBits(s_wifi_events, NATS_READY_BIT);
                 }
                 greeted = true;
             } else if (strcmp(line, "PING") == 0) {
-                if (!send_all("PONG\r\n", 6)) {
+                if (!nats_send_text("PONG\r\n")) {
                     dead = true;
                 }
+            } else if (strncmp(line, "-ERR", 4) == 0) {
+                ESP_LOGW(TAG, "NATS %s", line);
+                dead = true;
             } else if (strncmp(line, "MSG ", 4) == 0) {
                 int size = last_number(line);
                 if (size < 0 || size > 1024) {
                     dead = true;
                     break;
                 }
+                int waits = 0;
                 while (rx_len < size + 2 && !dead) {
                     int n = recv(s_nats_fd, rx + rx_len, sizeof(rx) - (size_t)rx_len, 0);
-                    if (n <= 0) {
+                    if (n == 0) {
                         dead = true;
+                    } else if (n < 0) {
+                        if ((errno != EAGAIN && errno != EWOULDBLOCK) || ++waits > 5) {
+                            dead = true;
+                        }
                     } else {
                         rx_len += n;
                     }
@@ -615,9 +692,49 @@ static void nats_task(void *arg)
             }
         }
         ESP_LOGW(TAG, "NATS connection closed");
-        close(s_nats_fd);
-        s_nats_fd = -1;
+        if (xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            xEventGroupClearBits(s_wifi_events, NATS_READY_BIT);
+            if (s_nats_fd >= 0) {
+                shutdown(s_nats_fd, SHUT_RDWR);
+                close(s_nats_fd);
+                s_nats_fd = -1;
+            }
+            xSemaphoreGive(s_tx_lock);
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static const char *const s_wifi_ssid[] = {WIFI_SSID, WIFI_SSID_2};
+static const char *const s_wifi_pass[] = {WIFI_PASS, WIFI_PASS_2};
+#define WIFI_NET_COUNT ((int)(sizeof(s_wifi_ssid) / sizeof(s_wifi_ssid[0])))
+static int s_wifi_index;
+
+static void wifi_apply(int index)
+{
+    wifi_config_t wifi = {0};
+    strncpy((char *)wifi.sta.ssid, s_wifi_ssid[index], sizeof(wifi.sta.ssid) - 1);
+    strncpy((char *)wifi.sta.password, s_wifi_pass[index], sizeof(wifi.sta.password) - 1);
+    wifi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi));
+    ESP_LOGI(TAG, "wifi network %s", s_wifi_ssid[index]);
+}
+
+/* Missing AP or a rejected password: try the other saved network.
+ * A drop from a network that was already joined retries that same SSID. */
+static bool wifi_try_other(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -626,12 +743,20 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "wifi disconnected, retrying");
+        wifi_event_sta_disconnected_t *disc = data;
+        uint8_t reason = disc != NULL ? disc->reason : 0;
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+        if (wifi_try_other(reason)) {
+            s_wifi_index = (s_wifi_index + 1) % WIFI_NET_COUNT;
+            ESP_LOGW(TAG, "wifi reason %u, trying %s", reason, s_wifi_ssid[s_wifi_index]);
+            wifi_apply(s_wifi_index);
+        } else {
+            ESP_LOGW(TAG, "wifi reason %u, retrying %s", reason, s_wifi_ssid[s_wifi_index]);
+        }
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = data;
-        ESP_LOGI(TAG, "wifi " IPSTR, IP2STR(&event->ip_info.ip));
+        ESP_LOGI(TAG, "wifi %s " IPSTR, s_wifi_ssid[s_wifi_index], IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
 }
@@ -654,13 +779,13 @@ static void wifi_start(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL, NULL));
 
-    wifi_config_t wifi = {0};
-    strncpy((char *)wifi.sta.ssid, WIFI_SSID, sizeof(wifi.sta.ssid) - 1);
-    strncpy((char *)wifi.sta.password, WIFI_PASS, sizeof(wifi.sta.password) - 1);
-    wifi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi));
+    s_wifi_index = 0;
+    wifi_apply(s_wifi_index);
     ESP_ERROR_CHECK(esp_wifi_start());
+    /* Modem sleep lets the access point drop the block-ack session. TCP then
+     * stalls, the live voltage goes stale, and a finished test can miss its window. */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 }
 
 static void configure_pins(void)
@@ -708,7 +833,8 @@ void app_main(void)
     ESP_LOGI(TAG, "gates: GPIO%d is 10 ohm, GPIO%d is 0.5 ohm", GATE_10_OHM_GPIO, GATE_0R5_OHM_GPIO);
 
     uint8_t addr = 0;
-    int idle_ms = VIN_PERIOD_MS;
+    int stream_ms = VIN_STREAM_MS;
+    int log_ms = VIN_PERIOD_MS;
     char test_id[TEST_ID_LEN];
     while (1) {
         if (s_dev == NULL && open_ads1115(bus, &addr) != ESP_OK) {
@@ -719,7 +845,7 @@ void app_main(void)
 
         if (xQueueReceive(s_tests, test_id, 0) == pdTRUE) {
             run_and_publish(test_id);
-            idle_ms = VIN_PERIOD_MS;
+            stream_ms = VIN_STREAM_MS;
             continue;
         }
 
@@ -733,11 +859,11 @@ void app_main(void)
                 drop_ads1115();
                 blink_times(3);
             }
-            idle_ms = VIN_PERIOD_MS;
+            stream_ms = VIN_STREAM_MS;
             continue;
         }
 
-        if (idle_ms >= VIN_PERIOD_MS) {
+        if (stream_ms >= VIN_STREAM_MS) {
             int32_t vin_mv = 0;
             int32_t pin_mv = 0;
             int16_t counts = 0;
@@ -745,12 +871,17 @@ void app_main(void)
                 drop_ads1115();
                 blink_times(3);
             } else {
-                ESP_LOGI(TAG, "Vin %ld mV (AIN2 %ld mV, %d counts)", (long)vin_mv, (long)pin_mv, counts);
+                publish_voltage(vin_mv);
+                if (log_ms >= VIN_PERIOD_MS) {
+                    ESP_LOGI(TAG, "Vin %ld mV (AIN2 %ld mV, %d counts)", (long)vin_mv, (long)pin_mv, counts);
+                    log_ms = 0;
+                }
             }
-            idle_ms = 0;
+            stream_ms = 0;
         }
 
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
-        idle_ms += POLL_MS;
+        stream_ms += POLL_MS;
+        log_ms += POLL_MS;
     }
 }
