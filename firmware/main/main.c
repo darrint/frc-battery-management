@@ -94,6 +94,8 @@ static SemaphoreHandle_t s_tx_lock;
 static int s_nats_fd = -1;
 static shunt_sample_t s_samples_10[MAX_SAMPLES];
 static shunt_sample_t s_samples_05[MAX_SAMPLES];
+static shunt_sample_t s_vin_10[MAX_SAMPLES];
+static shunt_sample_t s_vin_05[MAX_SAMPLES];
 static char s_json[8192];
 
 static void blink_times(int count)
@@ -290,48 +292,85 @@ static void drop_ads1115(void)
     }
 }
 
-/* Hold one gate high for 0.5 s and record AIN0-AIN1 for the whole pulse. */
+/* One conversion on the chosen input. The caller discards the first
+ * result after an input change so the multiplexer can settle. */
+static esp_err_t read_pulse_channel(bool shunt, int32_t *value, int16_t *counts)
+{
+    if (shunt) {
+        return read_shunt_uv(value, counts);
+    }
+    int32_t pin_mv = 0;
+    return read_divider_mv(value, &pin_mv, counts);
+}
+
+static esp_err_t read_settled(bool shunt, int32_t *value, int16_t *counts)
+{
+    int32_t discarded = 0;
+    int16_t discarded_counts = 0;
+    esp_err_t err = read_pulse_channel(shunt, &discarded, &discarded_counts);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return read_pulse_channel(shunt, value, counts);
+}
+
+/* Hold one gate high for 0.5 s. Alternate AIN0-AIN1 and AIN2. */
 static esp_err_t pulse_gate(gpio_num_t gate, const char *name, shunt_sample_t *samples, int *count_out,
-                            int32_t *avg_ma)
+                            int32_t *avg_ma, shunt_sample_t *vin_samples, int *vin_count, int32_t *avg_vin_mv)
 {
     gates_off();
     *count_out = 0;
     *avg_ma = 0;
+    *vin_count = 0;
+    *avg_vin_mv = 0;
     ESP_LOGI(TAG, "%s gate GPIO%d on", name, gate);
     gpio_set_level(gate, 1);
 
     int64_t start_us = esp_timer_get_time();
     int64_t sum_uv = 0;
+    int64_t sum_mv = 0;
     int samples_seen = 0;
+    int vin_seen = 0;
+    bool shunt = true;
     esp_err_t err = ESP_OK;
 
     while (esp_timer_get_time() - start_us < PULSE_US) {
-        int32_t microvolts = 0;
+        int32_t value = 0;
         int16_t counts = 0;
-        err = read_shunt_uv(&microvolts, &counts);
+        err = read_settled(shunt, &value, &counts);
         if (err != ESP_OK) {
             break;
         }
         int32_t t_ms = (int32_t)((esp_timer_get_time() - start_us) / 1000);
-        if (*count_out < MAX_SAMPLES) {
-            samples[*count_out].t_ms = t_ms;
-            samples[*count_out].uv = microvolts;
-            (*count_out)++;
+        if (shunt) {
+            if (*count_out < MAX_SAMPLES) {
+                samples[*count_out].t_ms = t_ms;
+                samples[*count_out].uv = value;
+                (*count_out)++;
+            }
+            sum_uv += value;
+            samples_seen++;
+            int32_t tenths = shunt_milliamps_tenths(value);
+            ESP_LOGI(TAG, "%s shunt %ld.%ld mA (%ld uV, %d counts)", name,
+                     (long)(tenths / 10), (long)(tenths < 0 ? -(tenths % 10) : tenths % 10),
+                     (long)value, counts);
+            if (counts > ADS1115_FULL_SCALE_COUNT || counts < -ADS1115_FULL_SCALE_COUNT) {
+                ESP_LOGW(TAG, "%s shunt is at the ±256 mV limit", name);
+            }
+        } else if (*vin_count < MAX_SAMPLES) {
+            vin_samples[*vin_count].t_ms = t_ms;
+            vin_samples[*vin_count].uv = value;
+            (*vin_count)++;
+            sum_mv += value;
+            vin_seen++;
+            ESP_LOGI(TAG, "%s terminal %ld mV", name, (long)value);
         }
-        sum_uv += microvolts;
-        samples_seen++;
-        int32_t tenths = shunt_milliamps_tenths(microvolts);
-        ESP_LOGI(TAG, "%s shunt %ld.%ld mA (%ld uV, %d counts)", name,
-                 (long)(tenths / 10), (long)(tenths < 0 ? -(tenths % 10) : tenths % 10),
-                 (long)microvolts, counts);
-        if (counts > ADS1115_FULL_SCALE_COUNT || counts < -ADS1115_FULL_SCALE_COUNT) {
-            ESP_LOGW(TAG, "%s shunt is at the ±256 mV limit", name);
-        }
+        shunt = !shunt;
     }
 
     gates_off();
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "%s shunt read failed: %s", name, esp_err_to_name(err));
+        ESP_LOGW(TAG, "%s read failed: %s", name, esp_err_to_name(err));
         return err;
     }
     if (samples_seen == 0) {
@@ -340,20 +379,25 @@ static esp_err_t pulse_gate(gpio_num_t gate, const char *name, shunt_sample_t *s
     int32_t avg_uv = (int32_t)(sum_uv / samples_seen);
     int32_t tenths = shunt_milliamps_tenths(avg_uv);
     *avg_ma = tenths_to_ma(tenths);
-    ESP_LOGI(TAG, "%s average %ld.%ld mA (%ld uV) over %d samples", name,
+    if (vin_seen > 0) {
+        *avg_vin_mv = (int32_t)(sum_mv / vin_seen);
+    }
+    ESP_LOGI(TAG, "%s average %ld.%ld mA (%ld uV) over %d samples, terminal %ld mV over %d", name,
              (long)(tenths / 10), (long)(tenths < 0 ? -(tenths % 10) : tenths % 10),
-             (long)avg_uv, samples_seen);
+             (long)avg_uv, samples_seen, (long)*avg_vin_mv, vin_seen);
     return ESP_OK;
 }
 
-static esp_err_t run_load_sequence(int *n10, int32_t *ma10, int *n05, int32_t *ma05)
+static esp_err_t run_load_sequence(int *n10, int32_t *ma10, int *n_vin10, int *n05, int32_t *ma05,
+                                   int *n_vin05)
 {
-    esp_err_t err = pulse_gate(GATE_10_OHM_GPIO, "10 ohm", s_samples_10, n10, ma10);
+    int32_t vin_mv = 0;
+    esp_err_t err = pulse_gate(GATE_10_OHM_GPIO, "10 ohm", s_samples_10, n10, ma10, s_vin_10, n_vin10, &vin_mv);
     if (err != ESP_OK) {
         return err;
     }
     vTaskDelay(pdMS_TO_TICKS(PULSE_GAP_MS));
-    return pulse_gate(GATE_0R5_OHM_GPIO, "0.5 ohm", s_samples_05, n05, ma05);
+    return pulse_gate(GATE_0R5_OHM_GPIO, "0.5 ohm", s_samples_05, n05, ma05, s_vin_05, n_vin05, &vin_mv);
 }
 
 static bool append_fmt(int *used, const char *fmt, ...)
@@ -369,14 +413,14 @@ static bool append_fmt(int *used, const char *fmt, ...)
     return true;
 }
 
-static bool append_samples(int *used, const shunt_sample_t *samples, int count)
+static bool append_samples(int *used, const char *field, const shunt_sample_t *samples, int count)
 {
     if (!append_fmt(used, "[")) {
         return false;
     }
     for (int i = 0; i < count; i++) {
-        if (!append_fmt(used, "%s{\"t_ms\":%ld,\"uv\":%ld}", i == 0 ? "" : ",",
-                        (long)samples[i].t_ms, (long)samples[i].uv)) {
+        if (!append_fmt(used, "%s{\"t_ms\":%ld,\"%s\":%ld}", i == 0 ? "" : ",",
+                        (long)samples[i].t_ms, field, (long)samples[i].uv)) {
             return false;
         }
     }
@@ -432,7 +476,7 @@ static bool nats_publish(const char *subject, const char *body, int body_len)
 }
 
 static void publish_result(const char *test_id, bool failed, bool have_vin, int32_t vin_mv, int n10,
-                           int32_t ma10, int n05, int32_t ma05)
+                           int32_t ma10, int n_vin10, int n05, int32_t ma05, int n_vin05)
 {
     int used = 0;
     bool fit = append_fmt(&used, "{\"test_id\":\"%s\"", test_id);
@@ -449,9 +493,13 @@ static void publish_result(const char *test_id, bool failed, bool have_vin, int3
         fit = fit && append_fmt(&used, ",\"ok\":false");
     }
     fit = fit && append_fmt(&used, ",\"load_10_ohm\":");
-    fit = fit && append_samples(&used, s_samples_10, n10);
+    fit = fit && append_samples(&used, "uv", s_samples_10, n10);
+    fit = fit && append_fmt(&used, ",\"load_10_ohm_mv\":");
+    fit = fit && append_samples(&used, "mv", s_vin_10, n_vin10);
     fit = fit && append_fmt(&used, ",\"load_05_ohm\":");
-    fit = fit && append_samples(&used, s_samples_05, n05);
+    fit = fit && append_samples(&used, "uv", s_samples_05, n05);
+    fit = fit && append_fmt(&used, ",\"load_05_ohm_mv\":");
+    fit = fit && append_samples(&used, "mv", s_vin_05, n_vin05);
     fit = fit && append_fmt(&used, "}");
     if (!fit) {
         ESP_LOGE(TAG, "result for %s did not fit", test_id);
@@ -497,15 +545,17 @@ static void run_and_publish(const char *test_id)
 
     int n10 = 0;
     int n05 = 0;
+    int n_vin10 = 0;
+    int n_vin05 = 0;
     int32_t ma10 = 0;
     int32_t ma05 = 0;
-    esp_err_t err = have_vin ? run_load_sequence(&n10, &ma10, &n05, &ma05) : ESP_FAIL;
+    esp_err_t err = have_vin ? run_load_sequence(&n10, &ma10, &n_vin10, &n05, &ma05, &n_vin05) : ESP_FAIL;
     gates_off();
     if (err != ESP_OK) {
         drop_ads1115();
         blink_times(3);
     }
-    publish_result(test_id, err != ESP_OK, have_vin, vin_mv, n10, ma10, n05, ma05);
+    publish_result(test_id, err != ESP_OK, have_vin, vin_mv, n10, ma10, n_vin10, n05, ma05, n_vin05);
 }
 
 static void queue_test_id(const char *payload, int len)
@@ -852,9 +902,11 @@ void app_main(void)
         if (button_pressed()) {
             int n10 = 0;
             int n05 = 0;
+            int n_vin10 = 0;
+            int n_vin05 = 0;
             int32_t ma10 = 0;
             int32_t ma05 = 0;
-            if (run_load_sequence(&n10, &ma10, &n05, &ma05) != ESP_OK) {
+            if (run_load_sequence(&n10, &ma10, &n_vin10, &n05, &ma05, &n_vin05) != ESP_OK) {
                 gates_off();
                 drop_ads1115();
                 blink_times(3);

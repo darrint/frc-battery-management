@@ -16,8 +16,10 @@ NATS subjects, with no authentication in this initial run:
 
   battery.test.result
     {"test_id", "open_circuit_mv", "load_10_ohm_ma", "load_05_ohm_ma",
-     "load_10_ohm", "load_05_ohm", "ok"}
-    Each load list is {"t_ms", "uv"} samples for that 0.5 s pulse.
+     "load_10_ohm", "load_05_ohm", "load_10_ohm_mv", "load_05_ohm_mv", "ok"}
+    Each current list is {"t_ms", "uv"} and each terminal-voltage list is
+    {"t_ms", "mv"} for that 0.5 s pulse. The two inputs are read one after
+    the other while the load is on.
     "ok" is optional. When it is missing, an open-circuit reading of at
     least 12000 mV passes. That floor is a placeholder for a 12 V pack.
     The averages can be left out; they are computed from the samples.
@@ -476,56 +478,157 @@ def mean_ma(points: list[tuple[int, float]]) -> int | None:
     return int(round(sum(value for _, value in points) / len(points)))
 
 
-def chart_svg(points: list[tuple[int, float]]) -> str:
-    """Current against a fixed 0–500 ms pulse, with zero at the bottom.
+def mean_mv(samples) -> int | None:
+    if not isinstance(samples, list):
+        return None
+    values = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        try:
+            values.append(int(sample["mv"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not values:
+        return None
+    return int(round(sum(values) / len(values)))
 
-    Scaling to the samples alone turns two nearby readings into a line
-    that fills the whole chart. Zero and the full pulse width keep a
-    short or sparse trace in proportion.
+
+def milliohm_from_drop(delta_mv: int, delta_ma: int) -> int | None:
+    if delta_mv <= 0 or delta_ma <= 0:
+        return None
+    return int(round(delta_mv * 1000 / delta_ma))
+
+
+def voltage_points(samples) -> list[tuple[int, int]]:
+    if not isinstance(samples, list):
+        return []
+    points = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        try:
+            points.append((int(sample["t_ms"]), int(sample["mv"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points
+
+
+def chart_svg(
+    points: list[tuple[int, float]],
+    voltage: list[tuple[int, int]] | None = None,
+    open_mv: int | None = None,
+) -> str:
+    """Current from zero, and terminal voltage on its own scale.
+
+    Current keeps zero at the bottom and the full 500 ms pulse, so a
+    short trace stays in proportion. Voltage is scaled around the sag
+    from open circuit, with at least a 0.5 V window so a flat trace
+    does not fill the chart.
     """
-    if not points:
+    if not points and not voltage:
         return ""
     width = 640
-    height = 220
-    pad_x = 58
+    height = 240
+    pad_left = 58
+    pad_right = 64 if voltage else 16
     pad_y = 28
-    t1 = max(500, max(point[0] for point in points))
-    peak = max(point[1] for point in points)
-    floor = min(0.0, min(point[1] for point in points))
-    y_top = max(peak * 1.15, 1.0)
-    span_y = y_top - floor
+    times = [point[0] for point in points]
+    if voltage:
+        times.extend(point[0] for point in voltage)
+    t1 = max(500, max(times))
+    plot_h = height - pad_y - 16
 
     def x_of(t_ms: int) -> float:
-        return pad_x + t_ms / t1 * (width - pad_x - 16)
+        return pad_left + t_ms / t1 * (width - pad_left - pad_right)
 
-    def y_of(milliamps: float) -> float:
-        return height - pad_y - (milliamps - floor) / span_y * (height - pad_y - 16)
+    current_markup = ""
+    current_labels = ""
+    if points:
+        peak = max(point[1] for point in points)
+        floor = min(0.0, min(point[1] for point in points))
+        y_top = max(peak * 1.15, 1.0)
+        span_y = y_top - floor
 
-    poly = " ".join(f"{x_of(t_ms):.1f},{y_of(value):.1f}" for t_ms, value in points)
-    dots = "\n".join(
-        f'<circle cx="{x_of(t_ms):.1f}" cy="{y_of(value):.1f}" r="3.5" fill="#1f4b3a"/>'
-        for t_ms, value in points
-    )
-    use_amps = y_top >= 1000
+        def y_current(milliamps: float) -> float:
+            return height - pad_y - (milliamps - floor) / span_y * plot_h
 
-    def y_label(milliamps: float) -> str:
-        if use_amps:
-            return f"{milliamps / 1000:.2f} A"
-        return f"{milliamps:.0f} mA"
+        poly = " ".join(f"{x_of(t_ms):.1f},{y_current(value):.1f}" for t_ms, value in points)
+        dots = "\n".join(
+            f'<circle cx="{x_of(t_ms):.1f}" cy="{y_current(value):.1f}" r="3.5" fill="#1f4b3a"/>'
+            for t_ms, value in points
+        )
+        use_amps = y_top >= 1000
 
+        def current_label(milliamps: float) -> str:
+            if use_amps:
+                return f"{milliamps / 1000:.2f} A"
+            return f"{milliamps:.0f} mA"
+
+        current_markup = f"""
+      <polyline fill="none" stroke="#1f4b3a" stroke-width="2" points="{poly}"/>
+      {dots}"""
+        current_labels = f"""
+      <text x="4" y="24" font-size="14" fill="#1f4b3a">{html.escape(current_label(y_top))}</text>
+      <text x="4" y="{height - pad_y}" font-size="14" fill="#1f4b3a">{html.escape(current_label(floor))}</text>"""
+
+    voltage_markup = ""
+    voltage_labels = ""
+    if voltage:
+        levels = [point[1] for point in voltage]
+        if open_mv is not None:
+            levels.append(open_mv)
+        low = min(levels)
+        high = max(levels)
+        span = max(high - low, 500)
+        mid = (high + low) / 2
+        v_floor = mid - span / 2 - span * 0.15
+        v_top = mid + span / 2 + span * 0.15
+        v_span = v_top - v_floor
+
+        def y_voltage(millivolts_value: float) -> float:
+            return height - pad_y - (millivolts_value - v_floor) / v_span * plot_h
+
+        vpoly = " ".join(f"{x_of(t_ms):.1f},{y_voltage(value):.1f}" for t_ms, value in voltage)
+        vdots = "\n".join(
+            f'<circle cx="{x_of(t_ms):.1f}" cy="{y_voltage(value):.1f}" r="3.5" fill="#8a4b08"/>'
+            for t_ms, value in voltage
+        )
+        open_line = ""
+        if open_mv is not None:
+            y_open = y_voltage(open_mv)
+            open_line = (
+                f'<line x1="{pad_left}" y1="{y_open:.1f}" x2="{width - pad_right}" '
+                f'y2="{y_open:.1f}" stroke="#8a4b08" stroke-dasharray="4 4"/>'
+            )
+        voltage_markup = f"""
+      {open_line}
+      <polyline fill="none" stroke="#8a4b08" stroke-width="2" points="{vpoly}"/>
+      {vdots}"""
+        voltage_labels = f"""
+      <text x="{width - pad_right + 6}" y="24" font-size="14" fill="#8a4b08">{v_top / 1000:.2f} V</text>
+      <text x="{width - pad_right + 6}" y="{height - pad_y}" font-size="14" fill="#8a4b08">{v_floor / 1000:.2f} V</text>"""
+
+    counts = f"{len(points)} current samples"
+    if voltage:
+        counts = f"{counts}, {len(voltage)} voltage samples"
     return f"""
     <svg class="chart" viewBox="0 0 {width} {height}" role="img">
-      <line x1="{pad_x}" y1="12" x2="{pad_x}" y2="{height - pad_y}" stroke="#b7b0a4"/>
-      <line x1="{pad_x}" y1="{height - pad_y}" x2="{width - 8}" y2="{height - pad_y}" stroke="#b7b0a4"/>
-      <polyline fill="none" stroke="#1f4b3a" stroke-width="2" points="{poly}"/>
-      {dots}
-      <text x="4" y="24" font-size="14" fill="#5c564c">{html.escape(y_label(y_top))}</text>
-      <text x="4" y="{height - pad_y}" font-size="14" fill="#5c564c">{html.escape(y_label(floor))}</text>
-      <text x="{pad_x}" y="{height - 6}" font-size="14" fill="#5c564c">0 ms</text>
-      <text x="{width - 70}" y="{height - 6}" font-size="14" fill="#5c564c">{t1} ms</text>
+      <line x1="{pad_left}" y1="12" x2="{pad_left}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      <line x1="{pad_left}" y1="{height - pad_y}" x2="{width - pad_right}" y2="{height - pad_y}" stroke="#b7b0a4"/>
+      {current_markup}
+      {voltage_markup}
+      {current_labels}
+      {voltage_labels}
+      <text x="{pad_left}" y="{height - 6}" font-size="14" fill="#5c564c">0 ms</text>
+      <text x="{width - pad_right - 52}" y="{height - 6}" font-size="14" fill="#5c564c">{t1} ms</text>
     </svg>
-    <p class="where">{len(points)} samples</p>
+    <p class="where">{counts}</p>
     """
+
+
+# The heavy-load part is marked 0.5 ohm. Measured 11.14 V at 19.8 A.
+HEAVY_LOAD_OHMS = 0.563
 
 
 def estimate_resistance(
@@ -534,17 +637,38 @@ def estimate_resistance(
     ma_10: int | None,
     ma_05: int | None,
 ) -> tuple[int | None, str | None]:
-    """Ohms inside the battery, from open-circuit voltage and one load.
+    """Ohms inside the battery from the terminal voltage while each load is on.
 
-    Terminal voltage during the pulse is taken as current times the load
-    resistance. The 0.5 ohm pulse is used when it actually drew current.
-    A MOSFET that is only partly on makes this number look high.
+    With both loads, divide the voltage difference by the current difference.
+    One loaded voltage uses the drop from the open-circuit reading. Older
+    results have no loaded voltage, so those still subtract the load resistance.
     """
     if open_circuit_mv is None or open_circuit_mv <= 0:
         return None, None
+    v10 = mean_mv(payload.get("load_10_ohm_mv"))
+    v05 = mean_mv(payload.get("load_05_ohm_mv"))
+    if (
+        v10 is not None
+        and v05 is not None
+        and ma_10 is not None
+        and ma_05 is not None
+        and ma_10 >= 20
+        and ma_05 >= 100
+    ):
+        both = milliohm_from_drop(v10 - v05, ma_05 - ma_10)
+        if both is not None:
+            return both, "both loads"
+    if v05 is not None and ma_05 is not None and ma_05 >= 100:
+        heavy = milliohm_from_drop(open_circuit_mv - v05, ma_05)
+        if heavy is not None:
+            return heavy, "0.5 ohm"
+    if v10 is not None and ma_10 is not None and ma_10 >= 20:
+        light = milliohm_from_drop(open_circuit_mv - v10, ma_10)
+        if light is not None:
+            return light, "10 ohm"
     voc = open_circuit_mv / 1000
     choices = (
-        (0.5, "load_05_ohm", ma_05, 100, "0.5 ohm"),
+        (HEAVY_LOAD_OHMS, "load_05_ohm", ma_05, 100, "0.5 ohm"),
         (10.0, "load_10_ohm", ma_10, 20, "10 ohm"),
     )
     for ohms, key, reported_ma, minimum_ma, name in choices:
@@ -567,6 +691,8 @@ def resistance_text(milliohm: int | None, load_name: str | None) -> str:
         shown = f"{milliohm / 1000:.2f} Ω"
     else:
         shown = f"{milliohm} mΩ"
+    if load_name == "both loads":
+        return f"Internal resistance {shown}, from the two load voltages."
     if load_name:
         return f"Internal resistance {shown}, from the {load_name} load."
     return f"Internal resistance {shown}."
@@ -575,12 +701,25 @@ def resistance_text(milliohm: int | None, load_name: str | None) -> str:
 def readings_html(test: dict) -> str:
     payload = stored_payload(test)
     charts = []
-    for title, key in (("10 ohm load", "load_10_ohm"), ("0.5 ohm load", "load_05_ohm")):
-        points = sample_points(payload.get(key))
-        if not points:
+    for title, current_key, voltage_key in (
+        ("10 ohm load", "load_10_ohm", "load_10_ohm_mv"),
+        ("0.5 ohm load", "load_05_ohm", "load_05_ohm_mv"),
+    ):
+        points = sample_points(payload.get(current_key))
+        volts = voltage_points(payload.get(voltage_key))
+        if not points and not volts:
             continue
-        charts.append(f"<h2>{title}</h2>{chart_svg(points)}")
+        charts.append(
+            f"<h2>{title}</h2>{chart_svg(points, volts, test.get('open_circuit_mv'))}"
+        )
     graph = "\n".join(charts)
+    terminals = []
+    for title, key in (("10 ohm", "load_10_ohm_mv"), ("0.5 ohm", "load_05_ohm_mv")):
+        terminal_mv = mean_mv(payload.get(key))
+        if terminal_mv is None:
+            continue
+        terminals.append(f"<p>{title} terminal {millivolts(terminal_mv)}</p>")
+    terminal_html = "\n".join(terminals)
     return (
         "<p>Open circuit "
         f"{millivolts(test['open_circuit_mv'])}</p>"
@@ -588,6 +727,7 @@ def readings_html(test: dict) -> str:
         f"{milliamps(test['load_10_ohm_ma'])}</p>"
         "<p>0.5 ohm load "
         f"{milliamps(test['load_05_ohm_ma'])}</p>"
+        f"{terminal_html}"
         f"<p>{html.escape(resistance_text(test.get('internal_resistance_milliohm'), test.get('resistance_load')))}</p>"
         f"{graph}"
     )
